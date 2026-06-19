@@ -88,7 +88,7 @@ def is_valid(href): # href <- Partial URL ("/wiki/" and onwards)
         if key in href:
             return False
         
-    if ":" in href and ": " not in href:
+    if ":_" not in href and ":" in href:
         return False
 
     return True
@@ -122,33 +122,45 @@ def worker(worker_id):
 
         time_start = time.perf_counter()
 
+        status = "OK"
+        total_reqs += 1
+
         try:
-            total_reqs += 1
             response = session.get(url, timeout=10)
-            response.raise_for_status()
 
-            time_finish = time.perf_counter()
-            load_time = time_finish - time_start
+            try:            
+                response.raise_for_status()
 
-            answer = response.text
+                time_finish = time.perf_counter()
+                load_time = time_finish - time_start
 
+                answer = response.text
+
+            except Exception as e:
+                print(cl(f"Error at worker N°{worker_id}, page {page}: {e}", "white", "on_light_red"))
+
+                retry = response.headers.get("Retry-After")
+
+                if retry:
+                    with rate_lock:
+                        retry = float(retry)
+                        next_request_time = max(
+                            next_request_time,
+                            time.perf_counter() + retry
+                        )
+
+                status = "ERROR"
+                load_time = 0
+                answer = ""
+                
         except Exception as e:
-            print(cl(f"Error at worker N°{worker_id}: {e}", "white", "on_light_red"))
+            print(cl(f"Error at worker N°{worker_id}, page {page}: {e}", "white", "on_light_red"))
 
-            retry = response.headers.get("Retry-After")
-
-            with rate_lock:
-                retry = float(retry)
-                next_request_time = max(
-                    next_request_time,
-                    time.perf_counter() + retry
-                )
-
+            status = "ERROR"
             load_time = 0
-
             answer = ""
 
-        result_queue.put( (page, response.status_code, answer, load_time) )
+        result_queue.put( (page, status, answer, load_time) )
 
         request_queue.task_done()
 
@@ -211,8 +223,8 @@ def monitor():
 
         last_n = n
 
-m = Thread(target=monitor, daemon=True)
-m.start()
+# m = Thread(target=monitor, daemon=True)
+# m.start()
 
 def get_links(answer, depth): # page <- Partial URL
 
@@ -229,7 +241,7 @@ def get_links(answer, depth): # page <- Partial URL
     # Selecting body of the page
     content = tree.xpath(
         '//div[contains(@class,"mw-body-content")]'
-        '//div[contains(@class,"mw-parser-output")]'
+        '//div[contains(@class,"mw-parser-output")]/*'
     )
 
     old_links = []
@@ -244,6 +256,8 @@ def get_links(answer, depth): # page <- Partial URL
             for i in STOP_IDS:
                 if child.xpath(f'.//*[@id="{i}"]'):
                     end = True
+        if "sidebar" in classes:
+            continue
 
         if end:
             break
@@ -300,9 +314,9 @@ def crawl(start_page):
             try:
                 page, status, answer, load_time = result_queue.get(timeout=0.1)
 
-                if status == 429:
+                if status == "ERROR":
                     request_queue.put(page)
-                    print(cl(f"ERROR: {page} - 429", "white", "on_light_red"))
+                    print(cl(f"ERROR: {page}", "white", "on_light_red"))
                     continue
                 
                 count += 1
@@ -313,13 +327,13 @@ def crawl(start_page):
                 name, true_name = url_into_name(page), url_into_name(true_title)
 
                 if not is_valid(true_title):
-                    print(cl(("0" * (lgt - len(str(count))) + str(count) + " " + name), "light_red"))
+                    print(cl(("0" * (lgt - len(str(count))) + str(count) + " " + name), "light_red"), cl(f"{(load_time * 1000):.2f}ms", "light_blue"))
                     print(cl(f"└> {true_name}", "light_red"))
                     pending_layer.pop(page, None)
                     continue
 
                 elif true_title != page:
-                    print(cl(("0" * (lgt - len(str(count))) + str(count) + " " + name), "light_yellow"))
+                    print(cl(("0" * (lgt - len(str(count))) + str(count) + " " + name), "light_yellow"), cl(f"{(load_time * 1000):.2f}ms", "light_blue"))
                     print(cl(f"└> {true_name}", "light_yellow"), end="")
                     if true_title in pending_layer:
                         print(cl(f" Merge", "light_magenta"))
@@ -365,7 +379,7 @@ def crawl(start_page):
             for i in v:
                 G.add_edge(i, k)
 
-G.add_node(START_PAGE, label=url_into_name(START_PAGE), depth=0)
+# G.add_node(START_PAGE, label=url_into_name(START_PAGE), depth=0)
 
 crawl(START_PAGE)
 
